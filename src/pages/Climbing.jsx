@@ -21,6 +21,7 @@ import {
   isUnderMaintenance, remainingMinutes, formatDuration, maintenanceState, requiredStaminaFor, isClosed, CLOSED_BELOW,
 } from '../data/maintenanceActivities'
 import TripleMatchGame from '../games/TripleMatchGame'
+import { CLIMB_LEVEL } from '../games/stageConfig'
 import { withFurigana } from '../utils/furigana'
 import { buildSummitText, shareText } from '../utils/share'
 import { sfx } from '../utils/sound'
@@ -407,12 +408,12 @@ export default function Climbing() {
       <TripleMatchGame
         key={stageKey}
         area={stg.area}
-        level={stg.level}
+        level={CLIMB_LEVEL[stg.level] || stg.level}
         match={stg.match}
         short={stg.short}
         many={stg.many}
         limited={limited}
-        label={`ステージ ${stageIdx + 1}/${N}`}
+        label={`ステージ ${stageIdx + 1}/${N} ${'★'.repeat(stg.level)}`}
         okText={stageIdx + 1 >= N ? '山頂へ！' : 'ステージ突破！'}
         quitText="登山をやめて下山する？"
         onMatch={handleMatch}

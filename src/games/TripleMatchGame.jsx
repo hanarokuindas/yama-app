@@ -15,9 +15,9 @@ import { preloadImages } from '../utils/preload'
 /*
  * 山探索：トリプルマッチ（横画面）
  *
- * 同じ標本を3つそろえると消える。Lv1 は盤面を全部消せばクリア、Lv2 からは上に出る「お題」を全部そろえるとクリア。
+ * 同じ標本を3つそろえると消える。Lv1〜4 は重なりなしで盤面を全部消せばクリア、Lv5 からは重なりがあり、上に出る「お題」を全部そろえるとクリア（stageConfig.js）。
  *   おじゃま … 3個ずつあり、そろえれば消せる（アルバムの対象にならない）
- *   ハズレ   … 1〜2個しかなく、取るとフィルムをふさいだままになる（Lv3から）
+ *   ハズレ   … 1〜2個しかなく、取るとフィルムをふさいだままになる（Lv7から）
  * 上に別の標本が重なっている標本は取れない。右のフィルム（7枠）が埋まるか時間切れで失敗。
  * そろえるたびの説明のポップは出さない（修正指示）。そろえた標本は onMatch で親に知らせる。
  *
@@ -103,13 +103,36 @@ function place(rng) {
 }
 
 /* 盤面の標本を生成。重なりと傾きで「山積み」を作る */
+/* 重なりなしの配置：盤面を升目に分け、1升に1つずつ少しずらして置く */
+function gridPlaces(n, rng) {
+  const cols = Math.max(1, Math.ceil(Math.sqrt(n * 2.3)))
+  const rows = Math.ceil(n / cols)
+  const cells = shuffle(Array.from({ length: cols * rows }, (_, i) => i), rng).slice(0, n)
+  return cells.map((c) => {
+    const col = c % cols
+    const row = Math.floor(c / cols)
+    return {
+      x: 6 + ((col + 0.5 + (rng() - 0.5) * 0.3) / cols) * 88,
+      y: 9 + ((row + 0.5 + (rng() - 0.5) * 0.3) / rows) * 82,
+      rot: (rng() - 0.5) * 30,
+      depth: rng(),
+      scale: 0.9 + rng() * 0.15,
+    }
+  })
+}
+
+function layout(count, stage, rng) {
+  return stage.overlap ? Array.from({ length: count }, () => place(rng)) : gridPlaces(count, rng)
+}
+
 function buildPieces({ main, decoys, hazure, extra }, stage, rng, MATCH) {
   const bag = []
   main.forEach((sp) => { for (let i = 0; i < stage.targetSets * MATCH; i++) bag.push({ sp, role: 'main' }) })
   decoys.forEach((sp) => { for (let i = 0; i < MATCH; i++) bag.push({ sp, role: 'decoy' }) })
   extra.forEach((sp) => { for (let i = 0; i < MATCH; i++) bag.push({ sp, role: 'limited' }) })
   hazure.forEach((sp) => { const n = rng() < 0.5 ? 1 : 2; for (let i = 0; i < n; i++) bag.push({ sp, role: 'hazure' }) })
-  return shuffle(bag, rng).map((b, i) => ({ uid: i, ...b, ...place(rng) }))
+  const spots = layout(bag.length, stage, rng)
+  return shuffle(bag, rng).map((b, i) => ({ uid: i, ...b, ...spots[i] }))
 }
 
 /* 上に別の標本が重なっていて取れない標本の uid */
@@ -197,7 +220,10 @@ export default function TripleMatchGame({
   }, [])
 
   const k = Math.max(0.75, Math.min(1.7, Math.sqrt((field.w * field.h) / REF_AREA)))
-  const covered = useMemo(() => coveredSet(pieces, field.w, field.h, k), [pieces, field, k])
+  const covered = useMemo(
+    () => (stage.overlap ? coveredSet(pieces, field.w, field.h, k) : new Set()),
+    [pieces, field, k, stage.overlap],
+  )
   // 重なり順（depth の小さい順に 1, 2, …）
   const layer = useMemo(() => {
     const order = [...pieces].sort((a, b) => a.depth - b.depth)
@@ -330,7 +356,10 @@ export default function TripleMatchGame({
     sfx.confirm()
     consume('shuffle')
     const rng = makeRng(Date.now())
-    setPieces((prev) => prev.map((p) => ({ ...p, ...place(rng), scale: p.scale })))
+    setPieces((prev) => {
+      const spots = layout(prev.length, stage, rng)
+      return prev.map((p, i) => ({ ...p, ...spots[i], scale: p.scale }))
+    })
   }
   const doUndo = () => {
     if (left.undo <= 0 || tray.length === 0 || busy()) return
@@ -350,7 +379,7 @@ export default function TripleMatchGame({
       {/* 上：探索Lv・ポイント・お題・残り時間 */}
       <div style={st.hud}>
         <div style={st.hudChip}>
-          {label || AREA_NAME[area]}<span style={st.hudSub}>{label ? `${AREA_NAME[area]}・${'★'.repeat(level)}` : `探索Lv.${level}`}</span>
+          {label || AREA_NAME[area]}<span style={st.hudSub}>{label ? AREA_NAME[area] : `探索Lv.${level}`}</span>
         </div>
         <div style={st.hudChip}>
           <GameIcon name="pcoin" size={20} />
