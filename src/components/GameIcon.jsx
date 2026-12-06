@@ -1,4 +1,5 @@
 import { iconImageUrl } from '../utils/iconAssets'
+import SafeImg from './SafeImg'
 
 /* ゲーム用SVGアイコンセット（絵文字の置き換え・フラットデザイン統一） */
 
@@ -634,13 +635,19 @@ export default function GameIcon({ name, size = 24, style }) {
   const img = iconImageUrl(name)
   if (img) {
     return (
-      <img src={img} width={size} height={size} alt=""
+      <SafeImg src={img} width={size} height={size} alt=""
+        fallback={<SvgIcon name={name} size={size} style={style} />}
         style={{ display: 'inline-block', verticalAlign: 'middle', flexShrink: 0, objectFit: 'contain', ...style }}
         draggable={false} />
     )
   }
+  return <SvgIcon name={name} size={size} style={style} />
+}
+
+// 画像が無い（読めない）ときの内蔵の絵。それも無ければ同じ大きさの空き
+function SvgIcon({ name, size, style }) {
   const icon = ICONS[name]
-  if (!icon) return null
+  if (!icon) return <span style={{ display: 'inline-block', width: size, height: size, flexShrink: 0, ...style }} />
   return (
     <svg xmlns="http://www.w3.org/2000/svg" width={size} height={size} viewBox="0 0 24 24" style={{ display: 'inline-block', verticalAlign: 'middle', flexShrink: 0, ...style }} aria-hidden>
       {icon}

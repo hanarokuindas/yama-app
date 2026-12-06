@@ -9,6 +9,8 @@ import { useGameStore } from '../stores/gameStore'
 import { exploreSpecies, EXPLORE_AREAS } from '../data/album'
 import { buildStage } from './stageConfig'
 import { specimenSprite } from '../utils/specimenAssets'
+import { iconImageUrl } from '../utils/iconAssets'
+import { preloadImages } from '../utils/preload'
 
 /*
  * 山探索：トリプルマッチ（横画面）
@@ -173,7 +175,15 @@ export default function TripleMatchGame({
   const [field, setField] = useState({ w: 640, h: 280 })
 
   useEffect(() => { cbRef.current = { onEnd, onMatch } })
-  useEffect(() => { stopRef.current = paused || confirmQuit }, [paused, confirmQuit])
+  // 盤面の絵を先に読み込んでから時間を動かす（回線が遅いと絵が欠けたまま始まるため）
+  const [ready, setReady] = useState(false)
+  useEffect(() => {
+    let alive = true
+    const urls = setup.pieces.map((p) => specimenSprite(p.sp.id) || iconImageUrl(p.sp.icon)).filter(Boolean)
+    preloadImages(urls).then(() => { if (alive) setReady(true) })
+    return () => { alive = false }
+  }, [setup])
+  useEffect(() => { stopRef.current = paused || confirmQuit || !ready }, [paused, confirmQuit, ready])
 
   // 盤面の大きさ（重なり判定に使う）
   useEffect(() => {
@@ -280,7 +290,7 @@ export default function TripleMatchGame({
     end(true, 'clear', score + bonus, matched)
   }, [targetsLeft, timeLeft, score, matched, end])
 
-  const busy = () => endedRef.current || paused || confirmQuit
+  const busy = () => endedRef.current || paused || confirmQuit || !ready
 
   /* ── 標本をタップ ── */
   const pick = (piece) => {
@@ -433,6 +443,12 @@ export default function TripleMatchGame({
           <Booster label="シャッフル" icon="sparkle" n={left.shuffle} onClick={doShuffle} />
         </div>
       </div>
+
+      {!ready && (
+        <div style={st.overlay}>
+          <div style={st.pauseCard}><div style={st.pauseTitle}>読み込み中…</div></div>
+        </div>
+      )}
 
       {(paused || confirmQuit) && (
         <div style={st.overlay}>
