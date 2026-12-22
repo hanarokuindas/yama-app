@@ -1,0 +1,173 @@
+"""単色の背景（白や緑）で生成した標本イラストを切り抜いて、アプリ用の透過WebPにする。
+
+  python tools/cutout_solid_bg.py <入力フォルダ> <出力フォルダ> [--preview 一覧.png] [--size 256] [--keep-holes]
+
+入力フォルダの <ID>.png（A1.png・YAT13.png など）を読み、出力フォルダに <ID>.webp を書き出す。
+同じ名前の古い .webp は上書きする。アプリの標本の絵は src/assets/specimens/<ID>.webp。
+
+しくみ
+  1. 画像の外周の色の中央値を背景色とみなす（白でも緑でもよい。1枚ごとに判定）
+  2. 背景色に近い色のうち、外周とつながっている部分を背景にする。輪郭は色の近さで半透明にぼかす
+  3. 葉や枝のすき間など、外周とつながらずに閉じ込められた背景色も透明にする（--keep-holes で無効）
+     白い花びらが背景と同じ純白だと穴になるので、白い被写体は緑の背景で生成する
+  4. 輪郭に残る背景色のにじみ（白い縁・緑のかぶり）を取り除く。緑の背景では、輪郭の近くの緑みも抑える
+  5. 被写体の範囲で切り出し、正方形の中央に余白をとって置き、指定の大きさに縮める
+
+最後に、1枚ずつ注意点を表示する
+  はみ出し … 被写体が画像の端に触れている（切れている可能性。作り直す）
+  背景ムラ … 外周の色がそろっていない（模様・グラデーション・床がある可能性。作り直す）
+  小さすぎ … 被写体が画像のごく一部しかない（切り抜きすぎの可能性。一覧で確かめる）
+--preview を付けると、明るい背景と暗い背景に並べた確認用の一覧画像を書き出す。
+"""
+import argparse
+import os
+import re
+import sys
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+T_LO = 18    # 背景色からこれより近い色は完全に背景
+T_HI = 70    # これより遠い色は完全に被写体。その間は半透明（輪郭のなめらかさ）
+HOLE_T = 12  # 閉じ込められた背景（すき間）とみなす近さ
+HOLE_MIN = 40  # すき間とみなす最小の面積（ピクセル）。小さい白い点は被写体の模様として残す
+FILL = 0.88  # 出力の正方形のうち、被写体が占める大きさ
+
+
+def edge_connected(mask):
+    """mask（True/False）のうち、画像の外周とつながっている部分"""
+    h, w = mask.shape
+    pad = np.zeros((h + 2, w + 2), dtype=np.uint8)
+    pad[1:-1, 1:-1] = np.where(mask, 255, 0)
+    pad[0, :] = pad[-1, :] = pad[:, 0] = pad[:, -1] = 255
+    im = Image.fromarray(pad, 'L').copy()
+    ImageDraw.floodfill(im, (0, 0), 128)
+    return (np.asarray(im) == 128)[1:-1, 1:-1]
+
+
+def large_regions(mask, min_area):
+    """mask の連結成分（4近傍）のうち、面積が min_area 以上のものだけを True にした配列"""
+    from collections import deque
+    h, w = mask.shape
+    seen = np.zeros_like(mask)
+    keep = np.zeros_like(mask)
+    for y0, x0 in zip(*np.nonzero(mask)):
+        if seen[y0, x0]:
+            continue
+        seen[y0, x0] = True
+        q, region = deque([(y0, x0)]), []
+        while q:
+            y, x = q.popleft()
+            region.append((y, x))
+            for ny, nx in ((y - 1, x), (y + 1, x), (y, x - 1), (y, x + 1)):
+                if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] and not seen[ny, nx]:
+                    seen[ny, nx] = True
+                    q.append((ny, nx))
+        if len(region) >= min_area:
+            ys, xs = zip(*region)
+            keep[list(ys), list(xs)] = True
+    return keep
+
+
+def cutout(path, size, keep_holes):
+    rgb = np.asarray(Image.open(path).convert('RGB')).astype(np.float32)
+    h, w, _ = rgb.shape
+    border = np.concatenate([rgb[:4].reshape(-1, 3), rgb[-4:].reshape(-1, 3),
+                             rgb[:, :4].reshape(-1, 3), rgb[:, -4:].reshape(-1, 3)])
+    bg = np.median(border, axis=0)
+    notes = []
+    if np.percentile(np.linalg.norm(border - bg, axis=1), 95) > T_LO:
+        notes.append('背景ムラ')
+
+    dist = np.linalg.norm(rgb - bg, axis=2)
+    background = edge_connected(dist < T_HI)
+    alpha = np.ones((h, w), dtype=np.float32)
+    alpha[background] = np.clip((dist[background] - T_LO) / (T_HI - T_LO), 0, 1)
+
+    if not keep_holes:
+        inner = (dist < HOLE_T) & ~background
+        if inner.any():
+            alpha[large_regions(inner, HOLE_MIN)] = 0
+
+    # 輪郭のにじみを取る：見えている色 = 被写体の色 × a + 背景色 × (1 - a) を逆算する
+    a = alpha[..., None]
+    soft = (alpha > 0) & (alpha < 1)
+    fixed = np.where(a > 0.05, (rgb - bg * (1 - a)) / np.maximum(a, 0.05), 0)
+    out = rgb.copy()
+    out[soft] = np.clip(fixed[soft], 0, 255)
+    # 緑の背景のときは、輪郭のまわり（背景から4px以内）に残った緑のかぶりを抑える
+    if bg[1] > bg[0] + 60 and bg[1] > bg[2] + 60:
+        near = alpha < 1
+        for _ in range(4):
+            near = near | np.roll(near, 1, 0) | np.roll(near, -1, 0) | np.roll(near, 1, 1) | np.roll(near, -1, 1)
+        g_max = np.maximum(out[..., 0], out[..., 2])
+        spill = near & (out[..., 1] > g_max)
+        out[..., 1][spill] = g_max[spill]
+    out[alpha == 0] = 0
+
+    ys, xs = np.nonzero(alpha > 0.1)
+    if len(ys) == 0:
+        return None, ['被写体なし']
+    y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+    if y0 <= 2 or x0 <= 2 or y1 >= h - 2 or x1 >= w - 2:
+        notes.append('はみ出し')
+    if (y1 - y0) * (x1 - x0) < 0.05 * h * w:
+        notes.append('小さすぎ')
+
+    rgba = np.dstack([out, alpha * 255]).astype(np.uint8)[y0:y1, x0:x1]
+    side = int(max(y1 - y0, x1 - x0) / FILL)
+    canvas = Image.new('RGBA', (side, side), (0, 0, 0, 0))
+    canvas.paste(Image.fromarray(rgba, 'RGBA'), ((side - (x1 - x0)) // 2, (side - (y1 - y0)) // 2))
+    return canvas.resize((size, size), Image.LANCZOS), notes
+
+
+def preview(items, out):
+    S, cols = 128, 10
+    rows = (len(items) + cols - 1) // cols
+    sheet = Image.new('RGB', (cols * S, rows * (S * 2 + 14)), (255, 255, 255))
+    dr = ImageDraw.Draw(sheet)
+    for i, (name, im) in enumerate(items):
+        x, y = (i % cols) * S, (i // cols) * (S * 2 + 14)
+        small = im.resize((S, S))
+        for k, color in enumerate([(239, 228, 207), (40, 40, 48)]):  # アプリのベージュ・暗い色（白い縁が見える）
+            tile = Image.new('RGB', (S, S), color)
+            tile.paste(small, (0, 0), small)
+            sheet.paste(tile, (x, y + k * S))
+        dr.text((x + 2, y + 2 * S), name, fill=(0, 0, 0))
+    sheet.save(out)
+
+
+def main():
+    ap = argparse.ArgumentParser(description='単色の背景の標本イラストを切り抜いて透過WebPにする')
+    ap.add_argument('src')
+    ap.add_argument('dst')
+    ap.add_argument('--preview')
+    ap.add_argument('--size', type=int, default=256)
+    ap.add_argument('--keep-holes', action='store_true')
+    args = ap.parse_args()
+
+    names = sorted(f for f in os.listdir(args.src) if re.fullmatch(r'[A-Z]+\d+\.png', f))
+    if not names:
+        sys.exit(f'{args.src} に <ID>.png（例：A1.png）がありません')
+    os.makedirs(args.dst, exist_ok=True)
+    done, warned = [], 0
+    for f in names:
+        sid = f[:-4]
+        im, notes = cutout(os.path.join(args.src, f), args.size, args.keep_holes)
+        if im is None:
+            print(f'{sid}: 失敗（{"・".join(notes)}）')
+            warned += 1
+            continue
+        im.save(os.path.join(args.dst, f'{sid}.webp'), 'WEBP', quality=90, method=6)
+        done.append((sid, im))
+        if notes:
+            warned += 1
+        print(f'{sid}: OK' + (f'（注意：{"・".join(notes)}）' if notes else ''))
+    if args.preview and done:
+        preview(done, args.preview)
+        print(f'確認用の一覧：{args.preview}')
+    print(f'{len(done)}枚を書き出し、うち注意あり・失敗 {warned}枚')
+
+
+if __name__ == '__main__':
+    main()
