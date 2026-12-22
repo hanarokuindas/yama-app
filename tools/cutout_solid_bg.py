@@ -1,6 +1,6 @@
 """単色の背景（白・緑・マゼンタ）で生成した標本イラストを切り抜いて、アプリ用の透過WebPにする。
 
-  python tools/cutout_solid_bg.py <入力フォルダ> <出力フォルダ> [--preview 一覧.png] [--size 256] [--keep-holes]
+  python tools/cutout_solid_bg.py <入力フォルダ> <出力フォルダ> [--preview 一覧.png] [--size 256] [--keep-holes] [--pale] [--despill]
 
 入力フォルダの <ID>.png（A1.png・YAT13.png など）を読み、出力フォルダに <ID>.webp を書き出す。
 同じ名前の古い .webp は上書きする。アプリの標本の絵は src/assets/specimens/<ID>.webp。
@@ -14,6 +14,10 @@
      緑・マゼンタの背景では、すき間の判定を少しゆるめる（被写体にまず無い色のため）
   4. 輪郭に残る背景色のにじみ（白い縁・緑のかぶり）を取り除く。輪郭の画素は、すぐ内側の被写体の色と
      背景色の混ざり具合から透明度を求め直す。緑・マゼンタの背景では、輪郭の近くの色かぶりも抑える
+     背景に近い淡い色の面が輪郭にあるもの（透明な宝石など）が透けるときは --pale をつける
+     （背景とみなす色の範囲をせまくする）
+     緑・マゼンタの背景で、葉の細かいすき間や半透明の羽に背景の色がうつったときは --despill をつける
+     （絵の全体から背景の色を取り除く。被写体に背景と似た色があるものには使わない）
   5. 被写体の範囲で切り出し、正方形の中央に余白をとって置き、指定の大きさに縮める
 
 最後に、1枚ずつ注意点を表示する
@@ -32,6 +36,7 @@ from PIL import Image, ImageDraw
 
 T_LO = 18    # 背景色からこれより近い色は完全に背景
 T_HI = 70    # これより遠い色は完全に被写体。その間は半透明（輪郭のなめらかさ）
+PALE = (8, 24)  # --pale のときの T_LO と T_HI
 HOLE_T = 12  # 閉じ込められた背景（すき間）とみなす近さ
 HOLE_T_KEY = 60  # 背景が緑・マゼンタのときの、すき間とみなす近さ
 HOLE_MIN = 40  # すき間とみなす最小の面積（ピクセル）。小さい白い点は被写体の模様として残す
@@ -106,7 +111,8 @@ def large_regions(mask, min_area):
     return keep
 
 
-def cutout(path, size, keep_holes):
+def cutout(path, size, keep_holes, pale=False, despill=False):
+    t_lo, t_hi = PALE if pale else (T_LO, T_HI)
     rgb = np.asarray(Image.open(path).convert('RGB')).astype(np.float32)
     h, w, _ = rgb.shape
     border = np.concatenate([rgb[:4].reshape(-1, 3), rgb[-4:].reshape(-1, 3),
@@ -117,9 +123,9 @@ def cutout(path, size, keep_holes):
         notes.append('背景ムラ')
 
     dist = np.linalg.norm(rgb - bg, axis=2)
-    background = edge_connected(dist < T_HI)
+    background = edge_connected(dist < t_hi)
     alpha = np.ones((h, w), dtype=np.float32)
-    alpha[background] = np.clip((dist[background] - T_LO) / (T_HI - T_LO), 0, 1)
+    alpha[background] = np.clip((dist[background] - t_lo) / (t_hi - t_lo), 0, 1)
 
     is_green = bg[1] > bg[0] + 60 and bg[1] > bg[2] + 60
     is_magenta = min(bg[0], bg[2]) > bg[1] + 60
@@ -128,9 +134,9 @@ def cutout(path, size, keep_holes):
         if inner.any():
             holes = large_regions(inner, HOLE_MIN)
             # すき間のふちの、背景色が混ざった画素も背景側に含める
-            holes |= grow(holes, RIM) & (dist < T_HI)
+            holes |= grow(holes, RIM) & (dist < t_hi)
             background |= holes
-            alpha[holes] = np.clip((dist[holes] - T_LO) / (T_HI - T_LO), 0, 1)
+            alpha[holes] = np.clip((dist[holes] - t_lo) / (t_hi - t_lo), 0, 1)
 
     # 輪郭のにじみを取る：見えている色 = 被写体の色 × a + 背景色 × (1 - a) と考える
     # 輪郭のすぐ内側の色を「被写体の色」とみなして a を求め直す（黒い被写体に灰色の線が残るのを防ぐ）
@@ -138,8 +144,18 @@ def cutout(path, size, keep_holes):
     fg, known = spread_color(rgb, ~band, RIM * 2 + 2)
     axis = fg - bg
     power = (axis ** 2).sum(axis=2)
-    rim = band & known & (power > 100 ** 2) & (dist > T_LO)
+    rim = band & known & (power > 100 ** 2) & (dist > t_lo)
     alpha[rim] = np.clip(((rgb - bg) * axis).sum(axis=2)[rim] / power[rim], 0, 1)
+
+    # 細かいすき間に残った背景色：背景の色みの強さのぶんだけ透明にする
+    if despill and (is_green or is_magenta):
+        def key(c):
+            if is_green:
+                return c[..., 1] - np.maximum(c[..., 0], c[..., 2])
+            return np.minimum(c[..., 0], c[..., 2]) - c[..., 1]
+        k = np.clip(key(rgb) / key(bg), 0, 1)
+        strong = k > 0.2
+        alpha[strong] = np.minimum(alpha, 1 - k)[strong]
 
     a = alpha[..., None]
     soft = (alpha > 0) & (alpha < 1)
@@ -148,7 +164,7 @@ def cutout(path, size, keep_holes):
     out[soft] = np.clip(fixed[soft], 0, 255)
     # 緑・マゼンタの背景のときは、輪郭のまわり（背景から4px以内）に残った色かぶりを抑える
     if is_green or is_magenta:
-        near = grow(alpha < 1, 4)
+        near = np.ones((h, w), dtype=bool) if despill else grow(alpha < 1, 4)
         if is_green:
             limit = np.maximum(out[..., 0], out[..., 2])
             spill = near & (out[..., 1] > limit)
@@ -199,6 +215,8 @@ def main():
     ap.add_argument('--preview')
     ap.add_argument('--size', type=int, default=256)
     ap.add_argument('--keep-holes', action='store_true')
+    ap.add_argument('--pale', action='store_true')
+    ap.add_argument('--despill', action='store_true')
     args = ap.parse_args()
 
     names = sorted(f for f in os.listdir(args.src) if re.fullmatch(r'[A-Z]+\d+\.png', f))
@@ -208,7 +226,7 @@ def main():
     done, warned = [], 0
     for f in names:
         sid = f[:-4]
-        im, notes = cutout(os.path.join(args.src, f), args.size, args.keep_holes)
+        im, notes = cutout(os.path.join(args.src, f), args.size, args.keep_holes, args.pale, args.despill)
         if im is None:
             print(f'{sid}: 失敗（{"・".join(notes)}）')
             warned += 1
